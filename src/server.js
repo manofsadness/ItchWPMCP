@@ -808,6 +808,206 @@ server.tool(
   }
 );
 
+// ── Sidebar / Widget Area Tools ────────────────────────────────────────────
+
+server.tool(
+  'wordpress_list_sidebars',
+  'List all registered WordPress sidebar and widget areas on the configured site (header, footer, sidebar, etc.).',
+  {},
+  async () => {
+    const sidebars = await wpFetch('/wp-json/wp/v2/sidebars');
+    return jsonText(sidebars.map((s) => ({
+      id: s.id,
+      name: s.name,
+      description: s.description,
+      status: s.status,
+      widgetCount: s.widgets?.length ?? 0,
+      widgets: s.widgets ?? [],
+    })));
+  }
+);
+
+server.tool(
+  'wordpress_get_sidebar',
+  'Get a specific WordPress sidebar/widget area with its current widget instance IDs.',
+  {
+    sidebarId: z.string().min(1),
+  },
+  async ({ sidebarId }) => {
+    const sidebar = await wpFetch(`/wp-json/wp/v2/sidebars/${encodeURIComponent(sidebarId)}`);
+    return jsonText({
+      id: sidebar.id,
+      name: sidebar.name,
+      description: sidebar.description,
+      status: sidebar.status,
+      widgets: sidebar.widgets ?? [],
+    });
+  }
+);
+
+server.tool(
+  'wordpress_list_widgets',
+  'List WordPress widget instances. Optionally filter by sidebar ID. Returns instance settings and rendered HTML preview.',
+  {
+    sidebar: z.string().optional(),
+  },
+  async ({ sidebar }) => {
+    const params = new URLSearchParams();
+    if (sidebar) params.set('sidebar', sidebar);
+    const qs = params.toString();
+    const widgets = await wpFetch(`/wp-json/wp/v2/widgets${qs ? `?${qs}` : ''}`);
+    return jsonText(widgets.map((w) => ({
+      id: w.id,
+      idBase: w.id_base,
+      sidebar: w.sidebar,
+      instance: w.instance?.raw ?? {},
+      renderedPreview: (w.rendered ?? '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120),
+    })));
+  }
+);
+
+server.tool(
+  'wordpress_create_widget',
+  'Create a new widget instance in a WordPress sidebar/widget area. For financial or custom HTML widgets use idBase="custom_html" with instance fields {title, content}. For plain text use idBase="text" with {title, text, filter: true}.',
+  {
+    sidebarId: z.string().min(1),
+    idBase: z.string().min(1),
+    instance: z.record(z.string(), z.any()),
+  },
+  async ({ sidebarId, idBase, instance }) => {
+    assertWritesAllowed();
+    const widget = await wpFetch('/wp-json/wp/v2/widgets', {
+      method: 'POST',
+      body: JSON.stringify({
+        sidebar: sidebarId,
+        id_base: idBase,
+        instance: { raw: instance },
+      }),
+    });
+    return jsonText({
+      id: widget.id,
+      idBase: widget.id_base,
+      sidebar: widget.sidebar,
+      instance: widget.instance?.raw ?? {},
+    });
+  }
+);
+
+server.tool(
+  'wordpress_update_widget',
+  'Update settings for an existing WordPress widget instance. Use wordpress_list_widgets to get the widget ID.',
+  {
+    widgetId: z.string().min(1),
+    instance: z.record(z.string(), z.any()).optional(),
+    sidebarId: z.string().optional(),
+  },
+  async ({ widgetId, instance, sidebarId }) => {
+    assertWritesAllowed();
+    const payload = removeUndefined({
+      sidebar: sidebarId,
+      instance: instance ? { raw: instance } : undefined,
+    });
+    assertPayloadNotEmpty(payload, 'wordpress_update_widget');
+    const widget = await wpFetch(`/wp-json/wp/v2/widgets/${encodeURIComponent(widgetId)}`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return jsonText({
+      id: widget.id,
+      idBase: widget.id_base,
+      sidebar: widget.sidebar,
+      instance: widget.instance?.raw ?? {},
+    });
+  }
+);
+
+server.tool(
+  'wordpress_delete_widget',
+  'Delete a WordPress widget instance. Requires confirmDelete=true. Use force=true to permanently delete instead of orphaning.',
+  {
+    widgetId: z.string().min(1),
+    force: z.boolean().default(false),
+    confirmDelete: z.boolean().default(false),
+  },
+  async ({ widgetId, force, confirmDelete }) => {
+    assertWritesAllowed();
+    assertConfirmed(confirmDelete, 'wordpress_delete_widget');
+    const result = await wpFetch(
+      `/wp-json/wp/v2/widgets/${encodeURIComponent(widgetId)}?force=${force ? 'true' : 'false'}`,
+      { method: 'DELETE' }
+    );
+    return jsonText(result);
+  }
+);
+
+// ── External API Proxy Tool ─────────────────────────────────────────────────
+
+server.tool(
+  'external_api_fetch',
+  'Fetch JSON from an external HTTPS API server-side. Bypasses browser CORS restrictions. Use for financial data sources like Oracle APIs, MarketCoincab, CoinGecko, CoinMarketCap, or any market data endpoint. Returns parsed JSON or raw text if non-JSON. Only HTTPS URLs allowed.',
+  {
+    url: z.string().min(1),
+    method: z.enum(['GET', 'POST', 'PUT', 'PATCH']).default('GET'),
+    headers: z.record(z.string(), z.string()).optional(),
+    queryParams: z.record(z.string(), z.string()).optional(),
+    body: z.record(z.string(), z.any()).optional(),
+    timeoutMs: z.number().int().min(1000).max(30000).default(10000),
+  },
+  async ({ url, method, headers, queryParams, body, timeoutMs }) => {
+    if (!url.startsWith('https://')) {
+      throw new Error('Only HTTPS URLs are allowed.');
+    }
+
+    let fullUrl = url;
+    if (queryParams && Object.keys(queryParams).length > 0) {
+      const sep = url.includes('?') ? '&' : '?';
+      fullUrl = `${url}${sep}${new URLSearchParams(queryParams).toString()}`;
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+      const response = await fetch(fullUrl, {
+        method,
+        headers: {
+          Accept: 'application/json',
+          ...(body ? { 'Content-Type': 'application/json' } : {}),
+          ...(headers ?? {}),
+        },
+        body: body ? JSON.stringify(body) : undefined,
+        signal: controller.signal,
+      });
+
+      const text = await response.text();
+      let data;
+      let isJson = true;
+
+      try {
+        data = text ? JSON.parse(text) : null;
+      } catch {
+        isJson = false;
+        data = text.slice(0, 3000);
+      }
+
+      return jsonText({
+        url: fullUrl,
+        status: response.status,
+        ok: response.ok,
+        isJson,
+        data,
+      });
+    } catch (err) {
+      if (err.name === 'AbortError') {
+        throw new Error(`Request timed out after ${timeoutMs}ms: ${fullUrl}`);
+      }
+      throw err;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+);
+
 server.tool(
   'wordpress_rest_request',
   'Advanced escape hatch for WordPress REST API calls. Non-GET requests obey write guards.',
@@ -832,6 +1032,786 @@ server.tool(
     }));
   }
 );
+
+// ── Elementor Page Builder Tools ───────────────────────────────────────────
+
+server.tool(
+  'elementor_get_page_structure',
+  'Read and summarize the Elementor data structure for a page or post as a readable tree (sections → columns/containers → widgets). Use before editing to understand current layout. Returns widget IDs needed for elementor_update_widget_settings.',
+  {
+    id: z.number().int().positive(),
+    postType: wpContentTypeSchema.default('page'),
+  },
+  async ({ id, postType }) => {
+    const item = await wpFetch(`/wp-json/wp/v2/${restBaseForContentType(postType)}/${id}?context=edit`);
+    const raw = item.meta?._elementor_data;
+    const elements = parseElementorData(raw);
+    return jsonText({
+      id: item.id,
+      title: renderText(item.title),
+      editMode: item.meta?._elementor_edit_mode ?? 'not set',
+      elementorVersion: item.meta?._elementor_version ?? 'unknown',
+      sectionCount: elements.length,
+      structure: summarizeElementorTree(elements),
+    });
+  }
+);
+
+server.tool(
+  'elementor_create_page',
+  'Create a new WordPress page pre-configured for Elementor editing (_elementor_edit_mode=builder). Optionally seed with initial Elementor JSON data. Returns the page ID to use with other elementor_* tools.',
+  {
+    title: z.string().min(1),
+    slug: z.string().optional(),
+    status: pageStatusSchema.default('draft'),
+    parent: z.number().int().nonnegative().optional(),
+    menuOrder: z.number().int().optional(),
+    initialData: z.array(z.any()).optional(),
+  },
+  async ({ title, slug, status, parent, menuOrder, initialData }) => {
+    assertWritesAllowed();
+
+    const page = await wpFetch('/wp-json/wp/v2/pages', {
+      method: 'POST',
+      body: JSON.stringify(removeUndefined({
+        title,
+        slug,
+        status,
+        parent,
+        menu_order: menuOrder,
+      })),
+    });
+
+    const metaPayload = removeUndefined({
+      _elementor_edit_mode: 'builder',
+      _elementor_version: '3.0.0',
+      _elementor_data: initialData ? JSON.stringify(initialData) : undefined,
+    });
+
+    const updated = await wpFetch(`/wp-json/wp/v2/pages/${page.id}?context=edit`, {
+      method: 'POST',
+      body: JSON.stringify({ meta: metaPayload }),
+    });
+
+    return jsonText({
+      id: updated.id,
+      status: updated.status,
+      title: renderText(updated.title),
+      slug: updated.slug,
+      link: updated.link,
+      elementorReady: true,
+      sectionCount: initialData?.length ?? 0,
+    });
+  }
+);
+
+server.tool(
+  'elementor_append_sections',
+  'Append one or more Elementor section or container objects to the end of a page\'s Elementor data. Each section must be a valid Elementor JSON object with elType "section" or "container". Use elementor_widget_reference for widget settings schemas, and generate 8-character random hex IDs for all "id" fields.',
+  {
+    id: z.number().int().positive(),
+    postType: wpContentTypeSchema.default('page'),
+    sections: z.array(z.record(z.string(), z.any())).min(1),
+  },
+  async ({ id, postType, sections }) => {
+    assertWritesAllowed();
+
+    const item = await wpFetch(`/wp-json/wp/v2/${restBaseForContentType(postType)}/${id}?context=edit`);
+    const existing = parseElementorData(item.meta?._elementor_data);
+    const updated = [...existing, ...sections];
+
+    const result = await wpFetch(`/wp-json/wp/v2/${restBaseForContentType(postType)}/${id}?context=edit`, {
+      method: 'POST',
+      body: JSON.stringify({ meta: { _elementor_data: JSON.stringify(updated) } }),
+    });
+
+    return jsonText({
+      id: result.id,
+      sectionCount: updated.length,
+      appendedCount: sections.length,
+      structure: summarizeElementorTree(updated),
+    });
+  }
+);
+
+server.tool(
+  'elementor_replace_section',
+  'Replace an Elementor section or container at a specific index with a new section object. Use elementor_get_page_structure first to find the target index.',
+  {
+    id: z.number().int().positive(),
+    postType: wpContentTypeSchema.default('page'),
+    sectionIndex: z.number().int().min(0),
+    section: z.record(z.string(), z.any()),
+  },
+  async ({ id, postType, sectionIndex, section }) => {
+    assertWritesAllowed();
+
+    const item = await wpFetch(`/wp-json/wp/v2/${restBaseForContentType(postType)}/${id}?context=edit`);
+    const elements = parseElementorData(item.meta?._elementor_data);
+
+    if (sectionIndex >= elements.length) {
+      throw new Error(`sectionIndex ${sectionIndex} out of range. Page has ${elements.length} section(s) (0–${elements.length - 1}).`);
+    }
+
+    const updated = [...elements];
+    updated[sectionIndex] = section;
+
+    const result = await wpFetch(`/wp-json/wp/v2/${restBaseForContentType(postType)}/${id}?context=edit`, {
+      method: 'POST',
+      body: JSON.stringify({ meta: { _elementor_data: JSON.stringify(updated) } }),
+    });
+
+    return jsonText({
+      id: result.id,
+      sectionCount: updated.length,
+      replacedIndex: sectionIndex,
+      structure: summarizeElementorTree(updated),
+    });
+  }
+);
+
+server.tool(
+  'elementor_delete_section',
+  'Delete an Elementor section or container at a specific index. Requires confirmDelete=true. Use elementor_get_page_structure first to find the target index.',
+  {
+    id: z.number().int().positive(),
+    postType: wpContentTypeSchema.default('page'),
+    sectionIndex: z.number().int().min(0),
+    confirmDelete: z.boolean().default(false),
+  },
+  async ({ id, postType, sectionIndex, confirmDelete }) => {
+    assertWritesAllowed();
+    assertConfirmed(confirmDelete, 'elementor_delete_section');
+
+    const item = await wpFetch(`/wp-json/wp/v2/${restBaseForContentType(postType)}/${id}?context=edit`);
+    const elements = parseElementorData(item.meta?._elementor_data);
+
+    if (sectionIndex >= elements.length) {
+      throw new Error(`sectionIndex ${sectionIndex} out of range. Page has ${elements.length} section(s) (0–${elements.length - 1}).`);
+    }
+
+    const updated = elements.filter((_, i) => i !== sectionIndex);
+
+    const result = await wpFetch(`/wp-json/wp/v2/${restBaseForContentType(postType)}/${id}?context=edit`, {
+      method: 'POST',
+      body: JSON.stringify({ meta: { _elementor_data: JSON.stringify(updated) } }),
+    });
+
+    return jsonText({
+      id: result.id,
+      sectionCount: updated.length,
+      deletedIndex: sectionIndex,
+      structure: summarizeElementorTree(updated),
+    });
+  }
+);
+
+server.tool(
+  'elementor_update_widget_settings',
+  'Find an Elementor widget by its ID (visible in elementor_get_page_structure output) and merge new settings into it. Only provided keys are changed; other settings remain unchanged.',
+  {
+    id: z.number().int().positive(),
+    postType: wpContentTypeSchema.default('page'),
+    widgetId: z.string().min(1),
+    settings: z.record(z.string(), z.any()),
+  },
+  async ({ id, postType, widgetId, settings }) => {
+    assertWritesAllowed();
+
+    const item = await wpFetch(`/wp-json/wp/v2/${restBaseForContentType(postType)}/${id}?context=edit`);
+    const elements = parseElementorData(item.meta?._elementor_data);
+
+    let found = false;
+    const updated = deepMapWidgets(elements, (widget) => {
+      if (widget.id === widgetId) {
+        found = true;
+        return { ...widget, settings: { ...(widget.settings ?? {}), ...settings } };
+      }
+      return widget;
+    });
+
+    if (!found) {
+      throw new Error(`Widget id "${widgetId}" not found in ${postType} ${id}. Use elementor_get_page_structure to list widget IDs.`);
+    }
+
+    const result = await wpFetch(`/wp-json/wp/v2/${restBaseForContentType(postType)}/${id}?context=edit`, {
+      method: 'POST',
+      body: JSON.stringify({ meta: { _elementor_data: JSON.stringify(updated) } }),
+    });
+
+    return jsonText({
+      id: result.id,
+      widgetId,
+      updatedSettings: settings,
+      structure: summarizeElementorTree(updated),
+    });
+  }
+);
+
+server.tool(
+  'elementor_list_templates',
+  'List Elementor templates saved in the template library on the configured site. Requires Elementor to be active.',
+  {
+    type: z.enum(['page', 'section', 'container', 'popup', 'header', 'footer', 'single', 'archive', 'any']).default('any'),
+  },
+  async ({ type }) => {
+    const url = type === 'any'
+      ? '/wp-json/elementor/v1/templates'
+      : `/wp-json/elementor/v1/templates?source=local&type=${type}`;
+    const response = await wpFetch(url);
+    const items = Array.isArray(response) ? response : (response?.data ?? []);
+    return jsonText(items.map((t) => ({
+      id: t.template_id ?? t.id,
+      title: t.title,
+      type: t.type,
+      author: t.author,
+      thumbnail: t.thumbnail ?? null,
+      created: t.created ?? null,
+    })));
+  }
+);
+
+server.tool(
+  'elementor_get_template',
+  'Get the full data for an Elementor template including its Elementor JSON content and a structure summary. Use to inspect before applying to a page.',
+  {
+    templateId: z.number().int().positive(),
+  },
+  async ({ templateId }) => {
+    const template = await wpFetch(`/wp-json/elementor/v1/templates/${templateId}`);
+    const content = template.content ?? null;
+    const parsed = content ? parseElementorData(content) : [];
+    return jsonText({
+      id: template.id ?? template.template_id,
+      title: template.title,
+      type: template.type,
+      structure: summarizeElementorTree(parsed),
+      content,
+    });
+  }
+);
+
+server.tool(
+  'elementor_apply_template',
+  'Apply an Elementor template\'s content to a page or post, replacing its current _elementor_data. The page _elementor_edit_mode is set to "builder" automatically.',
+  {
+    pageId: z.number().int().positive(),
+    postType: wpContentTypeSchema.default('page'),
+    templateId: z.number().int().positive(),
+  },
+  async ({ pageId, postType, templateId }) => {
+    assertWritesAllowed();
+
+    const template = await wpFetch(`/wp-json/elementor/v1/templates/${templateId}`);
+    const content = template.content;
+
+    if (!content) {
+      throw new Error(`Template ${templateId} has no content.`);
+    }
+
+    const contentStr = typeof content === 'string' ? content : JSON.stringify(content);
+
+    const result = await wpFetch(`/wp-json/wp/v2/${restBaseForContentType(postType)}/${pageId}?context=edit`, {
+      method: 'POST',
+      body: JSON.stringify({
+        meta: {
+          _elementor_data: contentStr,
+          _elementor_edit_mode: 'builder',
+        },
+      }),
+    });
+
+    return jsonText({
+      id: result.id,
+      title: renderText(result.title),
+      appliedTemplateId: templateId,
+      appliedTemplateTitle: template.title,
+      structure: summarizeElementorTree(parseElementorData(content)),
+    });
+  }
+);
+
+server.tool(
+  'elementor_save_as_template',
+  'Save a page\'s current Elementor data as a new reusable template in the Elementor library.',
+  {
+    pageId: z.number().int().positive(),
+    postType: wpContentTypeSchema.default('page'),
+    title: z.string().min(1),
+    type: z.enum(['page', 'section', 'container']).default('page'),
+  },
+  async ({ pageId, postType, title, type }) => {
+    assertWritesAllowed();
+
+    const item = await wpFetch(`/wp-json/wp/v2/${restBaseForContentType(postType)}/${pageId}?context=edit`);
+    const content = item.meta?._elementor_data;
+
+    if (!content) {
+      throw new Error(`${postType} ${pageId} has no Elementor data (_elementor_data is empty).`);
+    }
+
+    const template = await wpFetch('/wp-json/elementor/v1/templates', {
+      method: 'POST',
+      body: JSON.stringify({
+        title,
+        type,
+        content: typeof content === 'string' ? content : JSON.stringify(content),
+      }),
+    });
+
+    return jsonText({
+      id: template.id ?? template.template_id,
+      title: template.title,
+      type: template.type,
+    });
+  }
+);
+
+server.tool(
+  'elementor_widget_reference',
+  'Return schema reference and example JSON for Elementor widgets. Call without widgetType to list all supported widget type names. Call with a widgetType to get its settings schema and an example JSON object ready to embed in a section\'s elements array. Always call this before constructing widget JSON to ensure correct settings keys.',
+  {
+    widgetType: z.string().optional(),
+  },
+  async ({ widgetType }) => {
+    if (!widgetType) {
+      return jsonText({
+        widgetTypes: Object.keys(ELEMENTOR_WIDGETS),
+        note: 'Call with widgetType to get schema + example for a specific widget. For section/container structure, elType2 (classic) uses section > column > widget; elType3 (flexbox) uses container > widget. Generate random 8-char hex IDs for all "id" fields.',
+        sectionExample: {
+          elType2: {
+            id: 'a1b2c3d4',
+            elType: 'section',
+            settings: { layout: 'boxed' },
+            elements: [
+              {
+                id: 'e5f6a7b8',
+                elType: 'column',
+                settings: { _column_size: 100, _inline_size: null },
+                elements: [],
+              },
+            ],
+          },
+          elType3: {
+            id: 'c9d0e1f2',
+            elType: 'container',
+            settings: { content_width: 'boxed', flex_direction: 'column', flex_align_items: 'stretch' },
+            elements: [],
+          },
+          twoColumnSection: {
+            id: 'a1b2c3d4',
+            elType: 'section',
+            settings: { layout: 'boxed' },
+            elements: [
+              { id: 'col11111', elType: 'column', settings: { _column_size: 50, _inline_size: null }, elements: [] },
+              { id: 'col22222', elType: 'column', settings: { _column_size: 50, _inline_size: null }, elements: [] },
+            ],
+          },
+        },
+      });
+    }
+    const ref = ELEMENTOR_WIDGETS[widgetType];
+    if (!ref) {
+      return jsonText({ error: `Unknown widget type "${widgetType}".`, availableTypes: Object.keys(ELEMENTOR_WIDGETS) });
+    }
+    return jsonText(ref);
+  }
+);
+
+// ── Elementor helpers ───────────────────────────────────────────────────────
+
+function parseElementorData(raw) {
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw === 'string') {
+    try { return JSON.parse(raw); } catch { return []; }
+  }
+  return [];
+}
+
+function summarizeElementorTree(elements) {
+  return elements.map((el, index) => {
+    const node = { index, id: el.id, elType: el.elType };
+    if (el.elType === 'widget') {
+      node.widgetType = el.widgetType;
+      const s = el.settings ?? {};
+      if (s.title) node.title = s.title;
+      if (s.title_text) node.title = s.title_text;
+      if (s.text) node.text = s.text;
+      if (s.editor) node.editor = typeof s.editor === 'string' ? s.editor.replace(/<[^>]*>/g, '').slice(0, 80) : '[html]';
+      if (s.button_text) node.button_text = s.button_text;
+      if (s.image?.url) node.image_url = s.image.url;
+      if (s.address) node.address = s.address;
+    } else if (el.elements?.length) {
+      node.childCount = el.elements.length;
+      node.elements = summarizeElementorTree(el.elements);
+    } else {
+      node.childCount = 0;
+    }
+    return node;
+  });
+}
+
+function deepMapWidgets(elements, fn) {
+  return elements.map((el) => {
+    if (el.elType === 'widget') return fn(el);
+    if (el.elements?.length) return { ...el, elements: deepMapWidgets(el.elements, fn) };
+    return el;
+  });
+}
+
+const ELEMENTOR_WIDGETS = {
+  heading: {
+    description: 'Heading widget — renders h1–h6.',
+    settings: {
+      title: 'string — heading text (HTML allowed)',
+      header_size: 'h1 | h2 | h3 | h4 | h5 | h6 — default h2',
+      align: 'left | center | right | justify',
+      title_color: 'CSS color string',
+      link: '{ url: string, is_external: boolean, nofollow: boolean }',
+    },
+    example: {
+      id: 'REPLACE_ID',
+      elType: 'widget',
+      widgetType: 'heading',
+      settings: { title: 'Hello World', header_size: 'h1', align: 'center' },
+    },
+  },
+  'text-editor': {
+    description: 'Rich text / WYSIWYG widget — body copy with HTML.',
+    settings: {
+      editor: 'HTML string',
+      drop_cap: 'yes | no',
+      align: 'left | center | right | justify',
+    },
+    example: {
+      id: 'REPLACE_ID',
+      elType: 'widget',
+      widgetType: 'text-editor',
+      settings: { editor: '<p>Your content here.</p>', align: 'left' },
+    },
+  },
+  image: {
+    description: 'Single image widget.',
+    settings: {
+      image: '{ id: number, url: string } — media library item',
+      image_size: 'thumbnail | medium | large | full — default large',
+      align: 'left | center | right | none',
+      caption_source: 'none | attachment | custom',
+      caption: 'string — used when caption_source=custom',
+      link_to: 'none | file | custom',
+      link: '{ url: string, is_external: boolean }',
+      width: '{ unit: "px"|"%", size: number }',
+      height: '{ unit: "px", size: number }',
+    },
+    example: {
+      id: 'REPLACE_ID',
+      elType: 'widget',
+      widgetType: 'image',
+      settings: { image: { id: 123, url: 'https://example.com/image.jpg' }, align: 'center', image_size: 'full' },
+    },
+  },
+  button: {
+    description: 'CTA button widget.',
+    settings: {
+      text: 'string — button label',
+      link: '{ url: string, is_external: boolean, nofollow: boolean }',
+      align: 'left | center | right | justify',
+      size: 'xs | sm | md | lg | xl — default sm',
+      button_type: 'info | success | warning | danger — default info',
+      border_radius: '{ unit: "px", top: number, right: number, bottom: number, left: number, isLinked: boolean }',
+      icon: '{ library: string, value: string }',
+      icon_align: 'left | right',
+    },
+    example: {
+      id: 'REPLACE_ID',
+      elType: 'widget',
+      widgetType: 'button',
+      settings: { text: 'Get Started', link: { url: '/contact', is_external: false }, align: 'center', size: 'md' },
+    },
+  },
+  divider: {
+    description: 'Horizontal rule / decorative divider.',
+    settings: {
+      style: 'solid | double | dotted | dashed — default solid',
+      weight: '{ unit: "px", size: number } — line thickness',
+      width: '{ unit: "%", size: number } — line width',
+      color: 'CSS color',
+      gap: '{ unit: "px", size: number } — vertical spacing around line',
+    },
+    example: {
+      id: 'REPLACE_ID',
+      elType: 'widget',
+      widgetType: 'divider',
+      settings: { style: 'solid', color: '#CCCCCC', weight: { unit: 'px', size: 1 }, width: { unit: '%', size: 80 } },
+    },
+  },
+  spacer: {
+    description: 'Vertical blank space.',
+    settings: {
+      space: '{ unit: "px", size: number } — height of the blank area',
+    },
+    example: {
+      id: 'REPLACE_ID',
+      elType: 'widget',
+      widgetType: 'spacer',
+      settings: { space: { unit: 'px', size: 50 } },
+    },
+  },
+  icon: {
+    description: 'Single icon from Font Awesome or other registered icon libraries.',
+    settings: {
+      selected_icon: '{ library: "fa-solid"|"fa-regular"|"fa-brands", value: "fa-home" }',
+      view: 'default | stacked | framed',
+      shape: 'circle | square — for stacked/framed views',
+      align: 'left | center | right',
+      size: '{ unit: "px", size: number }',
+      primary_color: 'CSS color — icon fill color',
+      secondary_color: 'CSS color — background color for stacked/framed',
+      link: '{ url: string }',
+    },
+    example: {
+      id: 'REPLACE_ID',
+      elType: 'widget',
+      widgetType: 'icon',
+      settings: { selected_icon: { library: 'fa-solid', value: 'fa-star' }, view: 'stacked', shape: 'circle', align: 'center', size: { unit: 'px', size: 48 } },
+    },
+  },
+  'icon-box': {
+    description: 'Icon + title + description. Great for feature highlight cards.',
+    settings: {
+      selected_icon: '{ library: string, value: string }',
+      title_text: 'string',
+      title_size: 'h1|h2|h3|h4|h5|h6 — default h3',
+      description_text: 'string',
+      link: '{ url: string }',
+      position: 'top | left | right — icon position relative to text',
+    },
+    example: {
+      id: 'REPLACE_ID',
+      elType: 'widget',
+      widgetType: 'icon-box',
+      settings: {
+        selected_icon: { library: 'fa-solid', value: 'fa-rocket' },
+        title_text: 'Fast Performance',
+        title_size: 'h3',
+        description_text: 'Built for speed with optimized code.',
+        position: 'top',
+      },
+    },
+  },
+  'image-box': {
+    description: 'Image + title + description. Good for team members or product features.',
+    settings: {
+      image: '{ id: number, url: string }',
+      title_text: 'string',
+      title_size: 'h1|h2|h3|h4|h5|h6 — default h3',
+      description_text: 'string',
+      link: '{ url: string }',
+      position: 'top | left | right',
+    },
+    example: {
+      id: 'REPLACE_ID',
+      elType: 'widget',
+      widgetType: 'image-box',
+      settings: { image: { id: 0, url: '' }, title_text: 'Feature Title', description_text: 'Description here.', position: 'top' },
+    },
+  },
+  testimonial: {
+    description: 'Customer testimonial — quote, name, job title, and optional photo.',
+    settings: {
+      testimonial_content: 'string — the quote text',
+      testimonial_name: 'string — customer name',
+      testimonial_job: 'string — job title or company',
+      testimonial_image: '{ id: number, url: string }',
+      alignment: 'left | center | right',
+      url: '{ url: string }',
+    },
+    example: {
+      id: 'REPLACE_ID',
+      elType: 'widget',
+      widgetType: 'testimonial',
+      settings: { testimonial_content: 'This product changed my life!', testimonial_name: 'Jane Doe', testimonial_job: 'CEO at Acme', alignment: 'center' },
+    },
+  },
+  counter: {
+    description: 'Animated number counter. Great for stats sections.',
+    settings: {
+      starting_number: 'number — default 0',
+      ending_number: 'number — the final value',
+      prefix: 'string — shown before the number',
+      suffix: 'string — shown after the number, e.g. "+"',
+      duration: 'number — animation duration in ms, default 2000',
+      title: 'string — label displayed below the number',
+    },
+    example: {
+      id: 'REPLACE_ID',
+      elType: 'widget',
+      widgetType: 'counter',
+      settings: { starting_number: 0, ending_number: 500, suffix: '+', title: 'Happy Clients', duration: 2000 },
+    },
+  },
+  progress: {
+    description: 'Horizontal progress bar / skill bar.',
+    settings: {
+      title: 'string — label above the bar',
+      percent: '{ unit: "%", size: number } — fill percentage 0-100',
+      inner_text: 'string — text shown inside the filled bar, e.g. "75%"',
+      color: 'CSS color — bar fill color',
+      bar_color: 'CSS color — empty track background color',
+    },
+    example: {
+      id: 'REPLACE_ID',
+      elType: 'widget',
+      widgetType: 'progress',
+      settings: { title: 'Web Design', percent: { unit: '%', size: 80 }, inner_text: '80%' },
+    },
+  },
+  accordion: {
+    description: 'Collapsible accordion — one item open at a time. Good for FAQs.',
+    settings: {
+      tabs: 'array of { tab_title: string, tab_content: string (HTML) }',
+    },
+    example: {
+      id: 'REPLACE_ID',
+      elType: 'widget',
+      widgetType: 'accordion',
+      settings: {
+        tabs: [
+          { tab_title: 'Question 1?', tab_content: '<p>Answer to question 1.</p>' },
+          { tab_title: 'Question 2?', tab_content: '<p>Answer to question 2.</p>' },
+        ],
+      },
+    },
+  },
+  tabs: {
+    description: 'Horizontal tab switcher — one tab visible at a time.',
+    settings: {
+      tabs: 'array of { tab_title: string, tab_content: string (HTML) }',
+    },
+    example: {
+      id: 'REPLACE_ID',
+      elType: 'widget',
+      widgetType: 'tabs',
+      settings: {
+        tabs: [
+          { tab_title: 'Tab 1', tab_content: '<p>Content for tab 1.</p>' },
+          { tab_title: 'Tab 2', tab_content: '<p>Content for tab 2.</p>' },
+        ],
+      },
+    },
+  },
+  toggle: {
+    description: 'Expandable toggle items — multiple can be open simultaneously.',
+    settings: {
+      tabs: 'array of { tab_title: string, tab_content: string (HTML) }',
+    },
+    example: {
+      id: 'REPLACE_ID',
+      elType: 'widget',
+      widgetType: 'toggle',
+      settings: {
+        tabs: [{ tab_title: 'Section 1', tab_content: '<p>Content.</p>' }],
+      },
+    },
+  },
+  alert: {
+    description: 'Styled alert / notice box.',
+    settings: {
+      alert_type: 'info | success | warning | danger',
+      alert_title: 'string — bold heading inside the alert',
+      alert_description: 'string (HTML) — body text',
+      show_dismiss_button: 'yes | no',
+    },
+    example: {
+      id: 'REPLACE_ID',
+      elType: 'widget',
+      widgetType: 'alert',
+      settings: { alert_type: 'info', alert_title: 'Notice', alert_description: '<p>Important information here.</p>' },
+    },
+  },
+  html: {
+    description: 'Raw HTML widget. Use as last resort when no native widget works.',
+    settings: {
+      html: 'string — raw HTML markup',
+    },
+    example: {
+      id: 'REPLACE_ID',
+      elType: 'widget',
+      widgetType: 'html',
+      settings: { html: '<div class="custom">Custom HTML</div>' },
+    },
+  },
+  shortcode: {
+    description: 'WordPress shortcode widget.',
+    settings: {
+      shortcode: 'string — the shortcode, e.g. "[contact-form-7 id=\\"1\\"]"',
+    },
+    example: {
+      id: 'REPLACE_ID',
+      elType: 'widget',
+      widgetType: 'shortcode',
+      settings: { shortcode: '[contact-form-7 id="1" title="Contact form"]' },
+    },
+  },
+  video: {
+    description: 'Video embed — YouTube, Vimeo, or self-hosted MP4.',
+    settings: {
+      video_type: 'youtube | vimeo | hosted — default youtube',
+      youtube_url: 'string — full YouTube URL',
+      vimeo_url: 'string — full Vimeo URL',
+      autoplay: 'yes | no',
+      mute: 'yes | no',
+      loop: 'yes | no',
+      controls: 'yes | no',
+      aspect_ratio: '"169" | "219" | "43" | "11" — e.g. "169" = 16:9',
+    },
+    example: {
+      id: 'REPLACE_ID',
+      elType: 'widget',
+      widgetType: 'video',
+      settings: { video_type: 'youtube', youtube_url: 'https://www.youtube.com/watch?v=EXAMPLE', aspect_ratio: '169' },
+    },
+  },
+  google_maps: {
+    description: 'Google Maps embed.',
+    settings: {
+      address: 'string — location query, e.g. "New York, NY, USA"',
+      zoom: 'number — 1–20, default 10',
+      height: '{ unit: "px", size: number } — map container height',
+    },
+    example: {
+      id: 'REPLACE_ID',
+      elType: 'widget',
+      widgetType: 'google_maps',
+      settings: { address: 'New York, NY, USA', zoom: 12, height: { unit: 'px', size: 400 } },
+    },
+  },
+  'social-icons': {
+    description: 'Social media icon links row.',
+    settings: {
+      social_icon_list: 'array of { social_icon: { library: "fa-brands", value: "fa-facebook" }, link: { url: string, is_external: true }, item_icon_color: "default"|"custom" }',
+      shape: 'rounded | square | circle',
+      align: 'left | center | right',
+      size: 'xs | sm | md | lg | xl',
+    },
+    example: {
+      id: 'REPLACE_ID',
+      elType: 'widget',
+      widgetType: 'social-icons',
+      settings: {
+        social_icon_list: [
+          { social_icon: { library: 'fa-brands', value: 'fa-facebook' }, link: { url: 'https://facebook.com', is_external: true } },
+          { social_icon: { library: 'fa-brands', value: 'fa-instagram' }, link: { url: 'https://instagram.com', is_external: true } },
+          { social_icon: { library: 'fa-brands', value: 'fa-linkedin' }, link: { url: 'https://linkedin.com', is_external: true } },
+        ],
+        shape: 'circle',
+        align: 'center',
+        size: 'md',
+      },
+    },
+  },
+};
 
 const transport = new StdioServerTransport();
 await server.connect(transport);

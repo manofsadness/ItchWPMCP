@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(node --check src/server.js)",
+      "Bash(grep -v \"//\")"
+    ]
+  }
+}
