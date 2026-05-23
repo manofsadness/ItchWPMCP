@@ -1418,6 +1418,518 @@ server.tool(
   }
 );
 
+// ── FSE Templates (WP 7.0) ────────────────────────────────────────────────
+
+server.tool(
+  'wordpress_list_templates',
+  'List FSE (Full Site Editing) block templates on the configured site (e.g. single, archive, index, 404).',
+  {
+    type: z.string().optional(),
+    perPage: z.number().int().min(1).max(100).default(100),
+  },
+  async ({ type, perPage }) => {
+    const params = new URLSearchParams({ per_page: String(perPage), context: 'edit' });
+    if (type) params.set('type', type);
+    const templates = await wpFetch(`/wp-json/wp/v2/templates?${params.toString()}`);
+    const items = Array.isArray(templates) ? templates : (templates?.data ?? []);
+    return jsonText(items.map((t) => ({
+      id: t.id,
+      slug: t.slug,
+      title: renderText(t.title),
+      description: t.description,
+      status: t.status,
+      type: t.type,
+      theme: t.theme,
+      source: t.source,
+      date: t.date,
+      modified: t.modified,
+    })));
+  }
+);
+
+server.tool(
+  'wordpress_get_template',
+  'Get a single FSE block template by its composite ID (e.g. "twentytwentyfour//single") including its block markup.',
+  {
+    id: z.string().min(1),
+  },
+  async ({ id }) => {
+    const template = await wpFetch(`/wp-json/wp/v2/templates/${encodeURIComponent(id)}?context=edit`);
+    return jsonText({
+      id: template.id,
+      slug: template.slug,
+      title: renderText(template.title),
+      description: template.description,
+      status: template.status,
+      type: template.type,
+      theme: template.theme,
+      source: template.source,
+      content: template.content?.raw ?? template.content?.rendered ?? '',
+      date: template.date,
+      modified: template.modified,
+    });
+  }
+);
+
+server.tool(
+  'wordpress_create_template',
+  'Create a new custom FSE block template. Defaults to publish so it is active immediately.',
+  {
+    slug: z.string().min(1),
+    title: z.string().min(1),
+    content: z.string().default(''),
+    description: z.string().optional(),
+    status: pageStatusSchema.default('publish'),
+  },
+  async ({ slug, title, content, description, status }) => {
+    assertWritesAllowed();
+    const template = await wpFetch('/wp-json/wp/v2/templates', {
+      method: 'POST',
+      body: JSON.stringify(removeUndefined({ slug, title, content, description, status })),
+    });
+    return jsonText({
+      id: template.id,
+      slug: template.slug,
+      title: renderText(template.title),
+      status: template.status,
+    });
+  }
+);
+
+server.tool(
+  'wordpress_update_template',
+  'Update an FSE block template\'s content or title. Use wordpress_list_templates to get the template ID.',
+  {
+    id: z.string().min(1),
+    title: z.string().optional(),
+    content: z.string().optional(),
+    description: z.string().optional(),
+    status: pageStatusSchema.optional(),
+  },
+  async ({ id, title, content, description, status }) => {
+    assertWritesAllowed();
+    const payload = removeUndefined({ title, content, description, status });
+    assertPayloadNotEmpty(payload, 'wordpress_update_template');
+    const template = await wpFetch(`/wp-json/wp/v2/templates/${encodeURIComponent(id)}`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return jsonText({
+      id: template.id,
+      slug: template.slug,
+      title: renderText(template.title),
+      status: template.status,
+      modified: template.modified,
+    });
+  }
+);
+
+server.tool(
+  'wordpress_delete_template',
+  'Delete a custom FSE block template. Requires confirmDelete=true.',
+  {
+    id: z.string().min(1),
+    force: z.boolean().default(false),
+    confirmDelete: z.boolean().default(false),
+  },
+  async ({ id, force, confirmDelete }) => {
+    assertWritesAllowed();
+    assertConfirmed(confirmDelete, 'wordpress_delete_template');
+    const result = await wpFetch(
+      `/wp-json/wp/v2/templates/${encodeURIComponent(id)}?force=${force ? 'true' : 'false'}`,
+      { method: 'DELETE' }
+    );
+    return jsonText(result);
+  }
+);
+
+// ── FSE Template Parts (WP 7.0) ────────────────────────────────────────────
+
+server.tool(
+  'wordpress_list_template_parts',
+  'List FSE block template parts on the configured site (header, footer, sidebar regions).',
+  {
+    area: z.enum(['header', 'footer', 'sidebar', 'uncategorized']).optional(),
+    perPage: z.number().int().min(1).max(100).default(100),
+  },
+  async ({ area, perPage }) => {
+    const params = new URLSearchParams({ per_page: String(perPage), context: 'edit' });
+    if (area) params.set('area', area);
+    const parts = await wpFetch(`/wp-json/wp/v2/template-parts?${params.toString()}`);
+    const items = Array.isArray(parts) ? parts : (parts?.data ?? []);
+    return jsonText(items.map((t) => ({
+      id: t.id,
+      slug: t.slug,
+      title: renderText(t.title),
+      area: t.area,
+      status: t.status,
+      theme: t.theme,
+      source: t.source,
+      modified: t.modified,
+    })));
+  }
+);
+
+server.tool(
+  'wordpress_get_template_part',
+  'Get a single FSE template part by its composite ID (e.g. "twentytwentyfour//header") including its block markup.',
+  {
+    id: z.string().min(1),
+  },
+  async ({ id }) => {
+    const part = await wpFetch(`/wp-json/wp/v2/template-parts/${encodeURIComponent(id)}?context=edit`);
+    return jsonText({
+      id: part.id,
+      slug: part.slug,
+      title: renderText(part.title),
+      area: part.area,
+      status: part.status,
+      theme: part.theme,
+      source: part.source,
+      content: part.content?.raw ?? part.content?.rendered ?? '',
+      modified: part.modified,
+    });
+  }
+);
+
+server.tool(
+  'wordpress_update_template_part',
+  'Update an FSE template part\'s content, title, or area. Use wordpress_list_template_parts to get the ID.',
+  {
+    id: z.string().min(1),
+    title: z.string().optional(),
+    content: z.string().optional(),
+    area: z.enum(['header', 'footer', 'sidebar', 'uncategorized']).optional(),
+    status: pageStatusSchema.optional(),
+  },
+  async ({ id, title, content, area, status }) => {
+    assertWritesAllowed();
+    const payload = removeUndefined({ title, content, area, status });
+    assertPayloadNotEmpty(payload, 'wordpress_update_template_part');
+    const part = await wpFetch(`/wp-json/wp/v2/template-parts/${encodeURIComponent(id)}`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return jsonText({
+      id: part.id,
+      slug: part.slug,
+      title: renderText(part.title),
+      area: part.area,
+      status: part.status,
+      modified: part.modified,
+    });
+  }
+);
+
+// ── Synced Patterns / Reusable Blocks (WP 7.0) ────────────────────────────
+
+server.tool(
+  'wordpress_list_reusable_blocks',
+  'List synced patterns (formerly reusable blocks) on the configured WordPress site.',
+  {
+    search: z.string().optional(),
+    perPage: z.number().int().min(1).max(100).default(100),
+  },
+  async ({ search, perPage }) => {
+    const params = new URLSearchParams({ per_page: String(perPage), _fields: 'id,slug,title,status,link,modified' });
+    if (search) params.set('search', search);
+    const blocks = await wpFetch(`/wp-json/wp/v2/blocks?${params.toString()}`);
+    return jsonText(blocks.map((b) => ({
+      id: b.id,
+      title: renderText(b.title),
+      slug: b.slug,
+      status: b.status,
+      link: b.link,
+      modified: b.modified,
+    })));
+  }
+);
+
+server.tool(
+  'wordpress_get_reusable_block',
+  'Get a synced pattern (reusable block) by ID including its block markup content.',
+  {
+    id: z.number().int().positive(),
+  },
+  async ({ id }) => {
+    const block = await wpFetch(`/wp-json/wp/v2/blocks/${id}?context=edit`);
+    return jsonText({
+      id: block.id,
+      title: renderText(block.title),
+      slug: block.slug,
+      status: block.status,
+      content: block.content?.raw ?? block.content?.rendered ?? '',
+      link: block.link,
+      modified: block.modified,
+    });
+  }
+);
+
+server.tool(
+  'wordpress_create_reusable_block',
+  'Create a synced pattern (reusable block) with block markup content.',
+  {
+    title: z.string().min(1),
+    content: z.string().min(1),
+    status: contentStatusSchema.default('publish'),
+  },
+  async ({ title, content, status }) => {
+    assertWritesAllowed();
+    const block = await wpFetch('/wp-json/wp/v2/blocks', {
+      method: 'POST',
+      body: JSON.stringify({ title, content, status }),
+    });
+    return jsonText({
+      id: block.id,
+      title: renderText(block.title),
+      slug: block.slug,
+      status: block.status,
+      link: block.link,
+    });
+  }
+);
+
+server.tool(
+  'wordpress_update_reusable_block',
+  'Update a synced pattern (reusable block) by ID.',
+  {
+    id: z.number().int().positive(),
+    title: z.string().optional(),
+    content: z.string().optional(),
+    status: contentStatusSchema.optional(),
+  },
+  async ({ id, title, content, status }) => {
+    assertWritesAllowed();
+    const payload = removeUndefined({ title, content, status });
+    assertPayloadNotEmpty(payload, 'wordpress_update_reusable_block');
+    const block = await wpFetch(`/wp-json/wp/v2/blocks/${id}`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return jsonText({
+      id: block.id,
+      title: renderText(block.title),
+      slug: block.slug,
+      status: block.status,
+      modified: block.modified,
+    });
+  }
+);
+
+server.tool(
+  'wordpress_delete_reusable_block',
+  'Delete a synced pattern (reusable block) by ID. Requires confirmDelete=true.',
+  {
+    id: z.number().int().positive(),
+    force: z.boolean().default(false),
+    confirmDelete: z.boolean().default(false),
+  },
+  async ({ id, force, confirmDelete }) => {
+    assertWritesAllowed();
+    assertConfirmed(confirmDelete, 'wordpress_delete_reusable_block');
+    const result = await wpFetch(
+      `/wp-json/wp/v2/blocks/${id}?force=${force ? 'true' : 'false'}`,
+      { method: 'DELETE' }
+    );
+    return jsonText(result);
+  }
+);
+
+// ── Block Pattern Directory (WP 7.0) ──────────────────────────────────────
+
+server.tool(
+  'wordpress_list_block_patterns',
+  'List available block patterns registered on the configured WordPress site.',
+  {
+    category: z.string().optional(),
+    search: z.string().optional(),
+    perPage: z.number().int().min(1).max(100).default(50),
+  },
+  async ({ category, search, perPage }) => {
+    const params = new URLSearchParams({ per_page: String(perPage) });
+    if (category) params.set('category', category);
+    if (search) params.set('search', search);
+    const patterns = await wpFetch(`/wp-json/wp/v2/block-patterns/patterns?${params.toString()}`);
+    const items = Array.isArray(patterns) ? patterns : [];
+    return jsonText(items.map((p) => ({
+      name: p.name,
+      title: p.title,
+      description: p.description ?? '',
+      categories: p.categories ?? [],
+      keywords: p.keywords ?? [],
+      blockTypes: p.block_types ?? [],
+    })));
+  }
+);
+
+server.tool(
+  'wordpress_list_block_pattern_categories',
+  'List all registered block pattern categories on the configured site.',
+  {},
+  async () => jsonText(await wpFetch('/wp-json/wp/v2/block-patterns/categories'))
+);
+
+// ── Icons (WP 7.0) ────────────────────────────────────────────────────────
+
+server.tool(
+  'wordpress_list_icons',
+  'List registered SVG icons from the WordPress Icon Registry, introduced in WordPress 7.0. Returns icon names, categories, and SVG source.',
+  {
+    search: z.string().optional(),
+    category: z.string().optional(),
+    perPage: z.number().int().min(1).max(200).default(100),
+  },
+  async ({ search, category, perPage }) => {
+    const params = new URLSearchParams({ per_page: String(perPage) });
+    if (search) params.set('search', search);
+    if (category) params.set('category', category);
+    const icons = await wpFetch(`/wp-json/wp/v2/icons?${params.toString()}`);
+    const items = Array.isArray(icons) ? icons : (icons?.data ?? []);
+    return jsonText(items);
+  }
+);
+
+// ── Font Library (WP 7.0) ─────────────────────────────────────────────────
+
+server.tool(
+  'wordpress_list_font_families',
+  'List font families installed in the WordPress Font Library. Extended to all theme types in WordPress 7.0.',
+  {
+    search: z.string().optional(),
+    perPage: z.number().int().min(1).max(100).default(100),
+  },
+  async ({ search, perPage }) => {
+    const params = new URLSearchParams({ per_page: String(perPage) });
+    if (search) params.set('search', search);
+    const fonts = await wpFetch(`/wp-json/wp/v2/font-families?${params.toString()}`);
+    const items = Array.isArray(fonts) ? fonts : [];
+    return jsonText(items.map((f) => ({
+      id: f.id,
+      slug: f.slug,
+      name: renderText(f.name),
+      fontFamily: f.font_family_settings?.fontFamily ?? '',
+      category: f.font_family_settings?.category ?? '',
+    })));
+  }
+);
+
+server.tool(
+  'wordpress_list_font_faces',
+  'List font face variations (weight, style, src) for a specific font family from the WordPress Font Library.',
+  {
+    fontFamilyId: z.number().int().positive(),
+  },
+  async ({ fontFamilyId }) => {
+    const faces = await wpFetch(`/wp-json/wp/v2/font-families/${fontFamilyId}/font-faces`);
+    const items = Array.isArray(faces) ? faces : [];
+    return jsonText(items.map((f) => ({
+      id: f.id,
+      fontFaceSettings: f.font_face_settings ?? {},
+    })));
+  }
+);
+
+// ── Global Styles (WP 7.0) ────────────────────────────────────────────────
+
+server.tool(
+  'wordpress_get_global_styles',
+  'Get the active theme\'s global styles (colors, typography, spacing) from the WordPress Site Editor. Pass a theme stylesheet slug to retrieve styles for that specific theme.',
+  {
+    stylesheet: z.string().optional(),
+  },
+  async ({ stylesheet }) => {
+    if (stylesheet) {
+      return jsonText(await wpFetch(`/wp-json/wp/v2/global-styles/themes/${encodeURIComponent(stylesheet)}`));
+    }
+    return jsonText(await wpFetch('/wp-json/wp/v2/global-styles/me'));
+  }
+);
+
+server.tool(
+  'wordpress_update_global_styles',
+  'Update the active theme\'s global styles (colors, typography, spacing). Get the ID from wordpress_get_global_styles first.',
+  {
+    id: z.string().min(1),
+    styles: z.record(z.string(), z.any()).optional(),
+    settings: z.record(z.string(), z.any()).optional(),
+    title: z.string().optional(),
+  },
+  async ({ id, styles, settings, title }) => {
+    assertWritesAllowed();
+    const payload = removeUndefined({ styles, settings, title });
+    assertPayloadNotEmpty(payload, 'wordpress_update_global_styles');
+    return jsonText(await wpFetch(`/wp-json/wp/v2/global-styles/${encodeURIComponent(id)}`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }));
+  }
+);
+
+// ── Block Navigation Menus (WP 7.0) ───────────────────────────────────────
+
+server.tool(
+  'wordpress_list_navigation_menus',
+  'List block-based navigation menus (FSE navigation posts). These are distinct from classic WordPress menus.',
+  {
+    status: z.enum(['publish', 'draft', 'pending', 'private', 'future', 'any']).default('any'),
+    perPage: z.number().int().min(1).max(100).default(100),
+  },
+  async ({ status, perPage }) => {
+    const params = new URLSearchParams({ per_page: String(perPage), _fields: 'id,slug,title,status,link,modified' });
+    if (status !== 'any') params.set('status', status);
+    const navs = await wpFetch(`/wp-json/wp/v2/navigation?${params.toString()}`);
+    const items = Array.isArray(navs) ? navs : [];
+    return jsonText(items.map((n) => ({
+      id: n.id,
+      title: renderText(n.title),
+      slug: n.slug,
+      status: n.status,
+      link: n.link,
+      modified: n.modified,
+    })));
+  }
+);
+
+server.tool(
+  'wordpress_create_navigation',
+  'Create a new block-based navigation menu as an FSE navigation post.',
+  {
+    title: z.string().min(1),
+    content: z.string().default(''),
+    status: pageStatusSchema.default('publish'),
+  },
+  async ({ title, content, status }) => {
+    assertWritesAllowed();
+    const nav = await wpFetch('/wp-json/wp/v2/navigation', {
+      method: 'POST',
+      body: JSON.stringify({ title, content, status }),
+    });
+    return jsonText({
+      id: nav.id,
+      title: renderText(nav.title),
+      slug: nav.slug,
+      status: nav.status,
+      link: nav.link,
+    });
+  }
+);
+
+// ── WP AI Connectors & Abilities (WP 7.0) ─────────────────────────────────
+
+server.tool(
+  'wordpress_list_connectors',
+  'List registered external service connectors from the WordPress Connectors API (WordPress 7.0). Connectors allow plugins to share credentials for AI providers and other external services.',
+  {},
+  async () => jsonText(await wpFetch('/wp-json/wp/v2/connectors'))
+);
+
+server.tool(
+  'wordpress_list_ai_abilities',
+  'List registered AI abilities from the WP Abilities API (WordPress 7.0). Abilities define what AI tasks are available and executable on this site.',
+  {},
+  async () => jsonText(await wpFetch('/wp-json/wp-abilities/v1'))
+);
+
 // ── Elementor helpers ───────────────────────────────────────────────────────
 
 function parseElementorData(raw) {
