@@ -8,8 +8,8 @@
     "start": "node src/server.js"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.21.1",
-    "dotenv": "^17.2.3",
-    "zod": "^4.1.12"
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "dotenv": "^17.4.2",
+    "zod": "^4.6.7"
   }
 }
